@@ -1,0 +1,20 @@
+# Send only the Python source and dependencies. Mount storage at runtime.
+*
+!requirements.txt
+!src/
+!src/**
+
+**/.env
+**/.env.*
+**/.git
+**/.venv
+**/venv
+**/ENV
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.idea
+**/.vscode
+**/*.iml
+**/.DS_Store
