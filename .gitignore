@@ -15,6 +15,7 @@ dist/
 .env
 .env.*
 !.env.example
+!.env.prod.example
 .venv/
 venv/
 ENV/
@@ -31,6 +32,7 @@ ENV/
 /storage/runs/*
 !/storage/runs/.gitkeep
 /storage/outputs/
+/staticfiles/
 /storage/ai/*
 !/storage/ai/.gitkeep
 

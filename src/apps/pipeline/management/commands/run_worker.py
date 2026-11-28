@@ -118,10 +118,16 @@ class Command(BaseCommand):
         parser.add_argument("--once", action="store_true", help="Process at most one queued job.")
 
     def handle(self, *args, **options):
+        marker = getenv("PODCAST_WORKER_READY_FILE")
+        ready = Path(marker) if marker else None
+        if ready:
+            ready.unlink(missing_ok=True)
         check_ai_runtime()
 
         try:
             while True:
+                if ready:
+                    ready.touch(mode=0o600)
                 processed = process_next_job()
                 if options["once"]:
                     return
@@ -129,3 +135,6 @@ class Command(BaseCommand):
                     sleep(1)
         except KeyboardInterrupt:
             return
+        finally:
+            if ready:
+                ready.unlink(missing_ok=True)

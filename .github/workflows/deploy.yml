@@ -1,0 +1,72 @@
+name: Deploy backend to EC2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: podcast-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: vars.PODCAST_PRODUCTION_BRANCH != '' && github.ref_name == vars.PODCAST_PRODUCTION_BRANCH
+    environment: production
+    runs-on: ${{ vars.PODCAST_DEPLOY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate the AI revision
+        env:
+          AI_REPO: ${{ vars.PODCAST_AI_REPOSITORY }}
+          AI_REF: ${{ vars.PODCAST_AI_REVISION }}
+        run: |
+          [[ "$AI_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$AI_REF" =~ ^[a-f0-9]{40}$ ]]
+      - name: Check out the pinned AI package source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ vars.PODCAST_AI_REPOSITORY }}
+          ref: ${{ vars.PODCAST_AI_REVISION }}
+          token: ${{ secrets.PODCAST_AI_READ_TOKEN || github.token }}
+          path: ai-source
+          persist-credentials: false
+      - name: Build and publish the release images
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          AI_REF: ${{ vars.PODCAST_AI_REVISION }}
+          PLATFORM: ${{ vars.PODCAST_DOCKER_PLATFORM || 'linux/amd64' }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          api="$repository-api:$version"
+          worker="$repository-worker:$version"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "$PLATFORM" --target production --tag "$api" --push .
+          docker buildx build --platform "$PLATFORM" --target worker --tag "$worker" --push \
+            --build-context ai_source=./ai-source --build-arg PODCAST_AI_REVISION="$AI_REF" .
+          printf 'PODCAST_API_IMAGE=%s\nPODCAST_WORKER_IMAGE=%s\n' "$api" "$worker" > images.env
+      - name: Apply the release over SSH
+        env:
+          SSH_HOST: ${{ secrets.PODCAST_EC2_HOST }}
+          SSH_USER: ${{ secrets.PODCAST_EC2_USER }}
+          SSH_KEY: ${{ secrets.PODCAST_EC2_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PODCAST_EC2_KNOWN_HOSTS }}
+          DEPLOY_ROOT: ${{ vars.PODCAST_EC2_ROOT }}
+        run: |
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9.-]+$ ]]
+          [[ "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
+          [[ "$DEPLOY_ROOT" =~ ^/[a-zA-Z0-9._/-]+$ ]]
+          umask 077
+          key="$RUNNER_TEMP/podcast_ssh"
+          known="$RUNNER_TEMP/podcast_known_hosts"
+          printf '%s\n' "$SSH_KEY" > "$key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$known"
+          opts=(-i "$key" -o "UserKnownHostsFile=$known" -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          ssh_dest="$SSH_USER@$SSH_HOST"
+          release="$DEPLOY_ROOT/releases/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ssh "${opts[@]}" "$ssh_dest" "mkdir -p '$release'"
+          tar -czf - docker-compose.prod.yml images.env deploy/nginx/templates deploy/release.sh deploy/cleanup.sh |
+            ssh "${opts[@]}" "$ssh_dest" "tar -xzf - -C '$release'"
+          ssh "${opts[@]}" "$ssh_dest" "bash '$release/deploy/release.sh' '$DEPLOY_ROOT' '$release'"

@@ -1,0 +1,41 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<p><a href="{% url 'admin:pipeline_job_change' job_id %}">작업 정보</a></p>
+<p>작업 ID {{ run_id }}</p>
+{% if expired %}<p>운영자 보관 기간이 만료되었습니다.</p>{% endif %}
+{% if sources %}
+  <h2>입력 기사</h2>
+  {% for title, published_date, article in sources %}
+    <details>
+      <summary>{{ title }} · {{ published_date }}</summary>
+      {% if article %}<pre>{{ article }}</pre>{% else %}<p>원문 파일을 찾을 수 없습니다.</p>{% endif %}
+    </details>
+  {% endfor %}
+{% endif %}
+{% if show_audio %}
+  <h2>음성</h2>
+  <audio controls preload="none" src="{% url 'admin:pipeline_job_audio' job_id %}"></audio>
+  <p><a href="{% url 'admin:pipeline_job_audio' job_id %}?download=1">MP3 다운로드</a></p>
+{% endif %}
+{% if script %}
+  <h2>최종 대본</h2>
+  <p><a href="{% url 'admin:pipeline_job_script' job_id %}">TXT 다운로드</a></p>
+  <pre>{{ script }}</pre>
+{% endif %}
+{% if timeline.sentences %}
+  <h2>문장별 재생 시간</h2>
+  <ol>{% for line in timeline.sentences %}
+    <li>{{ line.start_ms }}ms–{{ line.end_ms }}ms {{ line.text }}</li>
+  {% endfor %}</ol>
+{% endif %}
+{% if can_purge %}
+  <details>
+    <summary>결과물 삭제</summary>
+    <p>입력 기사와 결과 파일을 삭제하면 다시 열 수 없습니다.</p>
+    <form action="{% url 'admin:pipeline_job_purge' job_id %}" method="post">
+      {% csrf_token %}
+      <button type="submit">삭제</button>
+    </form>
+  </details>
+{% endif %}
+{% endblock %}

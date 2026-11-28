@@ -3,12 +3,13 @@ from dataclasses import dataclass
 from os import replace
 from pathlib import Path
 from shutil import copyfile
-from stat import S_ISREG
 from tempfile import TemporaryDirectory
 from typing import TypedDict
 from uuid import UUID
 
 from django.conf import settings
+
+from .storage import AUDIO, SCRIPT, TIMELINE, artifact_store, file_size, read_text, workspace_path
 
 
 _SPEAKER_LABELS = {"ANNOUNCER": "진행자", "ANCHOR": "앵커", "REPORTER": "리포터"}
@@ -32,31 +33,9 @@ def _download_audio_path(run_id: UUID) -> Path:
     return settings.OUTPUTS_DIR / str(run_id) / "podcast.mp3"
 
 
-def _legacy_audio_path(run_id: UUID) -> Path:
-    return settings.RUNS_DIR / str(run_id) / "tts" / "episode.mp3"
-
-
-def _artifact_available(path: Path) -> bool:
-    try:
-        metadata = path.lstat()
-        if not S_ISREG(metadata.st_mode) or metadata.st_size == 0:
-            return False
-        with path.open("rb") as artifact:
-            return bool(artifact.read(1))
-    except OSError:
-        return False
-
-
-def find_download_audio(run_id: UUID) -> Path | None:
-    for path in (_download_audio_path(run_id), _legacy_audio_path(run_id)):
-        if _artifact_available(path):
-            return path
-    return None
-
-
 def publish_download_audio(run_id: UUID) -> bool:
-    source = _legacy_audio_path(run_id)
-    if not _artifact_available(source):
+    source = workspace_path(run_id, AUDIO)
+    if not file_size(source):
         return False
 
     destination = _download_audio_path(run_id)
@@ -70,17 +49,18 @@ def publish_download_audio(run_id: UUID) -> bool:
     return True
 
 
-def _read_json_artifact(path: Path) -> object:
-    if not _artifact_available(path):
+def read_json_artifact(store, run_id, key) -> object:
+    content = read_text(store, run_id, key)
+    if content is None:
         return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return json.loads(content)
+    except ValueError:
         return None
 
 
-def _read_script_turns(run_id: UUID) -> list[_ScriptTurn]:
-    episode = _read_json_artifact(settings.RUNS_DIR / str(run_id) / "p4" / "episode_merged.json")
+def _read_script_turns(run_id: UUID, store) -> list[_ScriptTurn]:
+    episode = read_json_artifact(store, run_id, SCRIPT)
     if not isinstance(episode, dict):
         return []
 
@@ -108,17 +88,17 @@ def _read_script_turns(run_id: UUID) -> list[_ScriptTurn]:
     return script
 
 
-def read_download_script(run_id: UUID) -> str | None:
+def read_download_script(run_id: UUID, store=None) -> str | None:
     lines = [
         f"{_SPEAKER_LABELS[turn.speaker]}: {turn.text}"
-        for turn in _read_script_turns(run_id)
+        for turn in _read_script_turns(run_id, store or artifact_store())
         if turn.text
     ]
     return "\n\n".join(lines) + "\n" if lines else None
 
 
-def _read_sentence_timeline(run_id: UUID, episode_id: UUID, turns: list[_ScriptTurn]) -> list[TranscriptSegment]:
-    timeline = _read_json_artifact(settings.RUNS_DIR / str(run_id) / "tts" / "timeline.json")
+def _read_sentence_timeline(run_id: UUID, episode_id: UUID, turns: list[_ScriptTurn], store) -> list[TranscriptSegment]:
+    timeline = read_json_artifact(store, run_id, TIMELINE)
     if not isinstance(timeline, dict) or timeline.get("episode_id") != str(episode_id):
         return []
     if type(timeline.get("version")) is not int or timeline["version"] != 1:
@@ -154,11 +134,12 @@ def _read_sentence_timeline(run_id: UUID, episode_id: UUID, turns: list[_ScriptT
     return segments if sentence_turns == [turn.uid for turn in turns] else []
 
 
-def read_playback_transcript(run_id: UUID, episode_id: UUID) -> list[TranscriptSegment]:
-    turns = [turn for turn in _read_script_turns(run_id) if turn.text]
+def read_playback_transcript(run_id: UUID, episode_id: UUID, store=None) -> list[TranscriptSegment]:
+    store = store or artifact_store()
+    turns = [turn for turn in _read_script_turns(run_id, store) if turn.text]
     if not turns:
         return []
-    timeline = _read_sentence_timeline(run_id, episode_id, turns)
+    timeline = _read_sentence_timeline(run_id, episode_id, turns, store)
     return timeline or [
         {"speaker": _SPEAKER_LABELS[turn.speaker], "text": turn.text, "start_ms": None, "end_ms": None}
         for turn in turns

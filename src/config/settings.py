@@ -30,6 +30,16 @@ def env_list(name):
     return [value.strip() for value in os.getenv(name, "").split(",") if value.strip()]
 
 
+def env_int(name, default, minimum=0):
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = -1
+    if value < minimum:
+        raise ImproperlyConfigured(f"{name} must be an integer of at least {minimum}.")
+    return value
+
+
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "").strip()
 if not SECRET_KEY:
     raise ImproperlyConfigured("Set DJANGO_SECRET_KEY in the environment or project .env.")
@@ -38,9 +48,27 @@ DEBUG = os.getenv("DJANGO_DEBUG", "false").strip().lower() in {"1", "true", "yes
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS")
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_CREDENTIALS = bool(CORS_ALLOWED_ORIGINS)
-CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
+CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS") or CORS_ALLOWED_ORIGINS
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
+
+PODCAST_RESULT_STORAGE = os.getenv("PODCAST_RESULT_STORAGE", "local")
+PODCAST_S3_BUCKET = os.getenv("PODCAST_S3_BUCKET", "")
+PODCAST_S3_PREFIX = os.getenv("PODCAST_S3_PREFIX", "results").strip("/")
+if PODCAST_RESULT_STORAGE not in {"local", "s3"}:
+    raise ImproperlyConfigured("PODCAST_RESULT_STORAGE must be local or s3.")
+if PODCAST_RESULT_STORAGE == "s3" and not (PODCAST_S3_BUCKET and PODCAST_S3_PREFIX):
+    raise ImproperlyConfigured("Set PODCAST_S3_BUCKET and PODCAST_S3_PREFIX for S3 storage.")
+
+PODCAST_DB_RETENTION_DAYS = env_int("PODCAST_DB_RETENTION_DAYS", 90, 30)
+PODCAST_SESSION_JOBS_PER_HOUR = env_int("PODCAST_SESSION_JOBS_PER_HOUR", 0)
+PODCAST_GLOBAL_JOBS_PER_HOUR = env_int("PODCAST_GLOBAL_JOBS_PER_HOUR", 0)
+PODCAST_MAX_PENDING_JOBS = env_int("PODCAST_MAX_PENDING_JOBS", 0)
+PODCAST_MAX_AI_ATTEMPTS = env_int("PODCAST_MAX_AI_ATTEMPTS", 1, 1)
+PODCAST_MAX_UPLOAD_ATTEMPTS = env_int("PODCAST_MAX_UPLOAD_ATTEMPTS", 3, 1)
+PODCAST_AI_TIMEOUT = env_int("PODCAST_AI_TIMEOUT", 0)
+PODCAST_RETRY_DELAY = env_int("PODCAST_RETRY_DELAY", 30)
+PODCAST_MAX_REQUEST_BYTES = 512 * 1024
 
 # Application definition
 
@@ -151,7 +179,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = Path(os.getenv("DJANGO_STATIC_ROOT", str(PROJECT_ROOT / "staticfiles")))
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field

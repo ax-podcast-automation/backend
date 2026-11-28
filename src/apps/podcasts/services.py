@@ -1,16 +1,61 @@
 import json
 import shutil
 from contextlib import ExitStack
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+from django.utils.crypto import salted_hmac
 
+from apps.pipeline.locks import podcast_lock
 from apps.pipeline.models import Job, PipelineRun
+from apps.pipeline.retention import UNAVAILABLE_STATES, USER_ACCESS
 
 from .models import Episode, EpisodeSource
 
 
-def register_podcast(*, broadcast_date, sources, creation_session_id):
+class AdmissionRejected(Exception):
+    pass
+
+
+def submit_podcast(*, broadcast_date, sources, creation_session_id):
+    canonical = json.dumps(
+        [broadcast_date, sorted(sources, key=lambda source: source["source_order"])],
+        default=str, ensure_ascii=False, sort_keys=True,
+    )
+    digest = salted_hmac("podcast.submission", canonical, algorithm="sha256").hexdigest()
+    with podcast_lock("submit", timeout=3) as acquired:
+        if not acquired:
+            raise AdmissionRejected("요청이 몰리고 있습니다. 잠시 후 다시 시도해 주세요.")
+
+        now = timezone.now()
+        jobs = Job.objects.all()
+        pending = jobs.filter(status__in=(Job.Status.QUEUED, Job.Status.RUNNING))
+        session_jobs = jobs.filter(run__episode__creation_session_id=creation_session_id)
+        duplicate = session_jobs.filter(request_digest=digest).exclude(artifact_state__in=UNAVAILABLE_STATES).filter(
+            Q(status__in=(Job.Status.QUEUED, Job.Status.RUNNING))
+            | Q(status=Job.Status.SUCCEEDED, finished_at__gt=now - USER_ACCESS)
+        ).select_related("run").order_by("-created_at").first()
+        if duplicate:
+            return duplicate
+
+        cutoff = now - timedelta(hours=1)
+        limits = (
+            (session_jobs.filter(created_at__gte=cutoff), settings.PODCAST_SESSION_JOBS_PER_HOUR),
+            (jobs.filter(created_at__gte=cutoff), settings.PODCAST_GLOBAL_JOBS_PER_HOUR),
+            (pending, settings.PODCAST_MAX_PENDING_JOBS),
+        )
+        if any(limit and query.count() >= limit for query, limit in limits):
+            raise AdmissionRejected("생성 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        return register_podcast(
+            broadcast_date=broadcast_date, sources=sources, creation_session_id=creation_session_id,
+            request_digest=digest,
+        )
+
+
+def register_podcast(*, broadcast_date, sources, creation_session_id, request_digest=""):
     episode = Episode(broadcast_date=broadcast_date, creation_session_id=creation_session_id)
     run = PipelineRun(episode=episode)
     input_dir = settings.INPUTS_DIR / str(run.pk)
@@ -64,7 +109,7 @@ def register_podcast(*, broadcast_date, sources, creation_session_id):
             episode.save(force_insert=True)
             EpisodeSource.objects.bulk_create(article_rows)
             run.save(force_insert=True)
-            job = Job.objects.create(run=run)
+            job = Job.objects.create(run=run, request_digest=request_digest)
 
         cleanup.pop_all()
 
