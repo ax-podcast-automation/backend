@@ -1,6 +1,6 @@
-from datetime import timedelta
+from io import BytesIO
 
-from django.http import FileResponse, HttpResponse
+from django.conf import settings
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
@@ -9,26 +9,28 @@ from django.views.decorators.csrf import csrf_protect
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import status
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import APIException, NotFound
 from rest_framework.parsers import JSONParser
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.pipeline.artifacts import find_download_audio, read_download_script, read_playback_transcript
+from apps.pipeline.artifacts import read_download_script, read_playback_transcript
 from apps.pipeline.models import Job
 from apps.pipeline.progress import get_current_step
+from apps.pipeline.retention import UNAVAILABLE_STATES, user_expiry
+from apps.pipeline.storage import AUDIO, ArtifactStorageError
 
 from .access import CREATION_SESSION_KEY, CSRF_HEADER, HasPodcastSession, get_or_create_podcast_session
+from .delivery import audio_response, job_store, script_response
 from .serializers import (
     PodcastAcceptedSerializer,
     PodcastCreateSerializer,
     PodcastStatusSerializer,
     PodcastTranscriptSerializer,
 )
-from .services import register_podcast
+from .services import AdmissionRejected, submit_podcast
 
-_RESULT_RETENTION = timedelta(hours=1)
 _FAILED_MESSAGES = {
     Job.Step.SCRIPT: "대본 생성 중 오류가 발생했습니다.",
     Job.Step.AUDIO: "음성 생성 중 오류가 발생했습니다.",
@@ -62,23 +64,29 @@ _SUCCEEDED_EXAMPLE = {
 }
 
 
-def _get_expires_at(job):
-    if job.finished_at and job.status in {Job.Status.SUCCEEDED, Job.Status.FAILED}:
-        return job.finished_at + _RESULT_RETENTION
-    return None
-
-
 def _download_error_status(job, expires_at):
     if job.status != Job.Status.SUCCEEDED or expires_at is None:
         return status.HTTP_409_CONFLICT
     if timezone.now() >= expires_at:
         return status.HTTP_410_GONE
+    if job.artifact_state in UNAVAILABLE_STATES:
+        return status.HTTP_404_NOT_FOUND
     return None
 
 
 class PodcastSessionRequiredView(APIView):
     authentication_classes = []
     permission_classes = [HasPodcastSession]
+
+    def handle_exception(self, exc):
+        if isinstance(exc, ArtifactStorageError):
+            return Response({"detail": "결과 저장소에 일시적으로 연결할 수 없습니다."}, status=503)
+        return super().handle_exception(exc)
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        return response
 
     def get_job(self, request, run_id):
         return get_object_or_404(
@@ -88,10 +96,24 @@ class PodcastSessionRequiredView(APIView):
         )
 
 
+class RequestTooLarge(APIException):
+    status_code = 413
+    default_detail = "요청 본문은 최대 512 KiB까지 허용됩니다."
+
+
+class PodcastJSONParser(JSONParser):
+    def parse(self, stream, media_type=None, parser_context=None):
+        limit = settings.PODCAST_MAX_REQUEST_BYTES
+        body = stream.read(limit + 1)
+        if len(body) > limit:
+            raise RequestTooLarge()
+        return super().parse(BytesIO(body), media_type, parser_context)
+
+
 @method_decorator(csrf_protect, name="dispatch")
 class PodcastCreateView(APIView):
     authentication_classes = []
-    parser_classes = [JSONParser]
+    parser_classes = [PodcastJSONParser]
 
     @extend_schema(
         tags=["Podcasts"],
@@ -108,6 +130,8 @@ class PodcastCreateView(APIView):
                 response=OpenApiTypes.OBJECT,
                 description="요청 필드 또는 기사 목록 검증 오류",
             ),
+            413: OpenApiResponse(description="요청 크기 제한"),
+            429: OpenApiResponse(description="생성 요청 한도"),
         },
         examples=[
             OpenApiExample(
@@ -147,10 +171,13 @@ class PodcastCreateView(APIView):
     def post(self, request):
         serializer = PodcastCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        job = register_podcast(
-            **serializer.validated_data, creation_session_id=get_or_create_podcast_session(request)
-        )
-        return Response(PodcastAcceptedSerializer(job).data, status=status.HTTP_202_ACCEPTED)
+        try:
+            job = submit_podcast(
+                **serializer.validated_data, creation_session_id=get_or_create_podcast_session(request)
+            )
+        except AdmissionRejected as error:
+            return Response({"detail": str(error)}, status=429, headers={"Cache-Control": "no-store"})
+        return Response(PodcastAcceptedSerializer(job).data, status=202, headers={"Cache-Control": "no-store"})
 
 
 class PodcastStatusView(PodcastSessionRequiredView):
@@ -207,14 +234,15 @@ class PodcastStatusView(PodcastSessionRequiredView):
         if job.status == Job.Status.FAILED:
             error_message = _FAILED_MESSAGES.get(current_step, "팟캐스트 생성 중 오류가 발생했습니다.")
 
-        expires_at = _get_expires_at(job)
+        expires_at = user_expiry(job)
         download_url = None
         script_download_url = None
         transcript_url = None
         if _download_error_status(job, expires_at) is None:
-            if find_download_audio(run_id):
+            store = job_store(job)
+            if store.size(run_id, AUDIO):
                 download_url = reverse("podcasts:download", kwargs={"run_id": run_id})
-            if read_download_script(run_id):
+            if read_download_script(run_id, store):
                 script_download_url = reverse("podcasts:download-script", kwargs={"run_id": run_id})
                 transcript_url = reverse("podcasts:transcript", kwargs={"run_id": run_id})
 
@@ -242,6 +270,17 @@ class ResultDownloadView(PodcastSessionRequiredView):
         # The download uses its own media type. DRF only renders error responses.
         return super().perform_content_negotiation(request, force=True)
 
+    def access_error(self, job, expired_message=None, unfinished_message=None):
+        error = _download_error_status(job, user_expiry(job))
+        if error == status.HTTP_404_NOT_FOUND:
+            raise NotFound("결과물을 찾을 수 없습니다.")
+        if error:
+            message = {
+                status.HTTP_410_GONE: expired_message,
+                status.HTTP_409_CONFLICT: unfinished_message,
+            }.get(error) or _DOWNLOAD_ERRORS[error]
+            return Response({"detail": message}, status=error)
+
 
 class PodcastDownloadView(ResultDownloadView):
     @extend_schema(
@@ -268,6 +307,8 @@ class PodcastDownloadView(ResultDownloadView):
                 response=OpenApiTypes.BINARY,
                 description="팟캐스트 MP3 파일",
             ),
+            (206, "audio/mpeg"): OpenApiResponse(OpenApiTypes.BINARY, description="오디오 구간"),
+            416: OpenApiResponse(description="유효하지 않은 오디오 범위"),
             404: OpenApiResponse(
                 response=OpenApiTypes.OBJECT,
                 description="작업 또는 음성 파일을 찾을 수 없습니다.",
@@ -284,26 +325,7 @@ class PodcastDownloadView(ResultDownloadView):
     )
     def get(self, request, run_id):
         job = self.get_job(request, run_id)
-        error_status = _download_error_status(job, _get_expires_at(job))
-        if error_status is not None:
-            return Response({"detail": _DOWNLOAD_ERRORS[error_status]}, status=error_status)
-
-        audio_path = find_download_audio(run_id)
-        if audio_path is None:
-            raise NotFound("다운로드할 음성 파일을 찾을 수 없습니다.")
-        try:
-            audio = audio_path.open("rb")
-        except (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError) as exc:
-            raise NotFound("다운로드할 음성 파일을 찾을 수 없습니다.") from exc
-
-        response = FileResponse(
-            audio,
-            as_attachment=True,
-            filename=f"podcast_{job.run.episode.broadcast_date:%Y%m%d}.mp3",
-            content_type="audio/mpeg",
-        )
-        response["Cache-Control"] = "no-store"
-        return response
+        return self.access_error(job) or audio_response(request, job)
 
 
 class PodcastScriptDownloadView(ResultDownloadView):
@@ -322,31 +344,10 @@ class PodcastScriptDownloadView(ResultDownloadView):
     )
     def get(self, request, run_id):
         job = self.get_job(request, run_id)
-        error_status = _download_error_status(job, _get_expires_at(job))
-        if error_status is not None:
-            message = (
-                "대본 파일의 다운로드 기간이 만료되었습니다."
-                if error_status == status.HTTP_410_GONE
-                else _DOWNLOAD_ERRORS[error_status]
-            )
-            return Response({"detail": message}, status=error_status)
-
-        script = read_download_script(run_id)
-        if script is None:
-            raise NotFound("다운로드할 대본 파일을 찾을 수 없습니다.")
-
-        filename = f"podcast_script_{job.run.episode.broadcast_date:%Y%m%d}.txt"
-        return HttpResponse(
-            script,
-            content_type="text/plain; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"',
-                "Cache-Control": "no-store",
-            },
-        )
+        return self.access_error(job, "대본 파일의 다운로드 기간이 만료되었습니다.") or script_response(job)
 
 
-class PodcastTranscriptView(PodcastSessionRequiredView):
+class PodcastTranscriptView(ResultDownloadView):
     @extend_schema(
         tags=["Podcasts"],
         summary="재생 화면 대본 조회",
@@ -360,16 +361,13 @@ class PodcastTranscriptView(PodcastSessionRequiredView):
     )
     def get(self, request, run_id):
         job = self.get_job(request, run_id)
-        error_status = _download_error_status(job, _get_expires_at(job))
-        if error_status is not None:
-            message = (
-                "대본 조회 기간이 만료되었습니다."
-                if error_status == status.HTTP_410_GONE
-                else "팟캐스트 생성이 완료된 작업의 대본만 조회할 수 있습니다."
-            )
-            return Response({"detail": message}, status=error_status)
+        error = self.access_error(
+            job, "대본 조회 기간이 만료되었습니다.", "팟캐스트 생성이 완료된 작업의 대본만 조회할 수 있습니다."
+        )
+        if error is not None:
+            return error
 
-        segments = read_playback_transcript(run_id, job.run.episode_id)
+        segments = read_playback_transcript(run_id, job.run.episode_id, job_store(job))
         if not segments:
             raise NotFound("조회할 대본 파일을 찾을 수 없습니다.")
 
