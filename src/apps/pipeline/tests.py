@@ -172,11 +172,10 @@ class WorkerRuntimeTests(SimpleTestCase):
 
     def setUp(self):
         voice_root = Path(self.enterContext(TemporaryDirectory()))
-        self.reporter_voice = voice_root / "reporter.wav"
-        self.reporter_voice.write_bytes(b"reporter reference")
-        anchor_voice = voice_root / "anchor.wav"
-        anchor_voice.write_bytes(b"anchor reference")
-        config = SimpleNamespace(
+        self.announcer_voice = voice_root / "refs" / "anchor.wav"
+        self.announcer_voice.parent.mkdir()
+        self.announcer_voice.write_bytes(b"announcer reference")
+        self.config = SimpleNamespace(
             models={
                 "p3": {
                     "provider": "gemini",
@@ -186,7 +185,7 @@ class WorkerRuntimeTests(SimpleTestCase):
                 "j1": "offline:test-judge",
                 "p5b": "anthropic:optional-model",
             },
-            tts={"voices": {"ANCHOR": str(anchor_voice), "REPORTER": "reporter.wav"}},
+            tts={"voices": {"ANNOUNCER": "refs/anchor.wav"}},
         )
         self.enterContext(
             patch.dict(
@@ -199,7 +198,7 @@ class WorkerRuntimeTests(SimpleTestCase):
                 },
             )
         )
-        self.enterContext(patch(f"{self.command_module}._load_ai_config", return_value=config))
+        self.enterContext(patch(f"{self.command_module}._load_ai_config", return_value=self.config))
         self.find_spec = self.enterContext(
             patch(f"{self.command_module}.find_spec", return_value=object())
         )
@@ -214,6 +213,30 @@ class WorkerRuntimeTests(SimpleTestCase):
             call_command("run_worker", once=True)
         self.process.assert_not_called()
 
+    def test_modal_checks_sdk_and_tokens_without_local_tts_dependencies(self):
+        self.config.tts["backend"] = "modal"
+        self.find_spec.side_effect = lambda name: None if name in {"modal", "torch", "qwen_tts"} else object()
+        tokens = {"MODAL_TOKEN_ID": "", "MODAL_TOKEN_SECRET": ""}
+        with patch.dict("os.environ", tokens):
+            with self.assertRaisesMessage(CommandError, "ax-podcast[tts-remote]"):
+                call_command("run_worker", once=True)
+            self.find_spec.side_effect = lambda name: None if name in {"torch", "qwen_tts"} else object()
+            with self.assertRaisesMessage(CommandError, "Set MODAL_TOKEN_ID"):
+                call_command("run_worker", once=True)
+            with patch.dict("os.environ", {"MODAL_TOKEN_ID": "test-id"}):
+                with self.assertRaisesMessage(CommandError, "Set MODAL_TOKEN_SECRET"):
+                    call_command("run_worker", once=True)
+                self.process.assert_not_called()
+                with patch.dict("os.environ", {"MODAL_TOKEN_SECRET": "test-secret"}):
+                    call_command("run_worker", once=True)
+        self.process.assert_called_once_with()
+
+    def test_rejects_a_tts_only_config_before_polling(self):
+        self.config.models = {}
+        with self.assertRaisesMessage(CommandError, "Use the full AI configuration"):
+            call_command("run_worker", once=True)
+        self.process.assert_not_called()
+
     def test_uses_the_provider_specific_key_env(self):
         with patch.dict("os.environ", {"PODCAST_GEMINI_KEY": ""}):
             with self.assertRaisesMessage(CommandError, "Set PODCAST_GEMINI_KEY"):
@@ -224,8 +247,8 @@ class WorkerRuntimeTests(SimpleTestCase):
         self.process.assert_called_once_with()
 
     def test_checks_the_reference_audio_before_polling(self):
-        self.reporter_voice.unlink()
+        self.announcer_voice.unlink()
 
-        with self.assertRaisesMessage(CommandError, "readable reference audio for REPORTER"):
+        with self.assertRaisesMessage(CommandError, "readable reference audio for ANNOUNCER"):
             call_command("run_worker", once=True)
         self.process.assert_not_called()

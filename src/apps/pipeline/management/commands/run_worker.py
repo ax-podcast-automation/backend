@@ -8,7 +8,11 @@ from django.core.management.base import BaseCommand, CommandError
 from ...worker import process_next_job
 
 
-AI_MODULES = ("pydantic", "yaml", "numpy", "soundfile", "soxr", "torch", "qwen_tts")
+AI_MODULES = ("pydantic", "yaml", "numpy", "soundfile", "soxr")
+TTS_RUNTIME = {
+    "local": (("torch", "qwen_tts"), "tts"),
+    "modal": (("modal",), "tts-remote"),
+}
 PROVIDER_RUNTIME = {
     "gemini": ("google.genai", "GEMINI_API_KEY"),
     "anthropic": ("anthropic", "ANTHROPIC_API_KEY"),
@@ -33,6 +37,8 @@ def _load_ai_config():
 
 
 def _check_provider_runtime(models):
+    if not isinstance(models, dict) or not {"p3", "j1"} <= models.keys():
+        raise CommandError("Use the full AI configuration, including the script and review model settings.")
     for stage, spec in models.items():
         # The current AI run skips P5b even when a model is listed in the preset.
         if stage == "p5b":
@@ -59,8 +65,8 @@ def _check_provider_runtime(models):
 
 def _check_voice_references(tts):
     voices = tts.get("voices") or {}
-    if not isinstance(voices, dict) or not {"ANCHOR", "REPORTER"} <= voices.keys():
-        raise CommandError("Configure ANCHOR and REPORTER reference audio in tts.voices.")
+    if not isinstance(voices, dict) or "ANNOUNCER" not in voices:
+        raise CommandError("Configure ANNOUNCER reference audio in tts.voices.")
 
     root = Path(getenv("AX_VOICES_ROOT") or ".")
     for speaker, voice in voices.items():
@@ -83,9 +89,24 @@ def check_ai_runtime():
     missing_modules = [module for module in AI_MODULES if not _module_available(module)]
     if missing_modules:
         missing = ", ".join(missing_modules)
-        raise CommandError(f"Install ax-podcast[tts] to provide missing worker modules ({missing}).")
+        raise CommandError(f"Install the AI worker dependencies to provide missing modules ({missing}).")
 
     config = _load_ai_config()
+    backend = config.tts.get("backend", "local") if isinstance(config.tts, dict) else None
+    if not isinstance(backend, str) or backend not in TTS_RUNTIME:
+        raise CommandError("Set tts.backend to 'local' or 'modal' in the AI configuration.")
+
+    modules, extra = TTS_RUNTIME[backend]
+    missing_modules = [module for module in modules if not _module_available(module)]
+    if missing_modules:
+        missing = ", ".join(missing_modules)
+        raise CommandError(f"Install ax-podcast[{extra}] to provide missing worker modules ({missing}).")
+
+    if backend == "modal":
+        for key in ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"):
+            if not getenv(key, "").strip():
+                raise CommandError(f"Set {key} in the worker environment.")
+
     _check_provider_runtime(config.models)
     _check_voice_references(config.tts)
 
