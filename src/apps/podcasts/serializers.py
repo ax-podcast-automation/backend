@@ -31,9 +31,9 @@ class OrderField(serializers.IntegerField):
 
 
 class ArticleInputSerializer(serializers.Serializer):
-    title = TextField()
+    title = TextField(max_length=300)
     published_date = ISODateField()
-    body_text = TextField(trim_whitespace=False)
+    body_text = TextField(trim_whitespace=False, max_length=50000)
     source_order = OrderField(min_value=1, max_value=5)
 
     def validate_title(self, value):
@@ -60,14 +60,23 @@ class PodcastCreateSerializer(serializers.Serializer):
         orders = {source["source_order"] for source in value}
         if orders != set(range(1, len(value) + 1)):
             raise serializers.ValidationError("기사 순서는 1부터 기사 수까지 중복 없이 지정해 주세요.")
+        try:
+            size = sum(len(source["body_text"].encode("utf-8")) for source in value)
+        except UnicodeError as error:
+            raise serializers.ValidationError("기사 본문의 문자 인코딩이 올바르지 않습니다.") from error
+        if size > 128 * 1024:
+            raise serializers.ValidationError("기사 본문은 전체 128 KiB까지 입력할 수 있습니다.")
         return value
 
 
 class PodcastAcceptedSerializer(serializers.Serializer):
     episode_id = serializers.UUIDField(source="run.episode_id")
     run_id = serializers.UUIDField()
-    status = serializers.ChoiceField(choices=[Job.Status.QUEUED])
+    status = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(default_timezone=UTC)
+
+    def get_status(self, job) -> str:
+        return Job.Status.QUEUED
 
 
 class PodcastStatusSerializer(serializers.Serializer):

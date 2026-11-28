@@ -1,6 +1,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from django.conf import settings
 from django.middleware.csrf import get_token
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -40,4 +41,6 @@ class PodcastSessionView(APIView):
 
     @extend_schema(responses=PodcastSessionSerializer)
     def get(self, request):
+        if settings.PODCAST_SESSION_JOBS_PER_HOUR:
+            get_or_create_podcast_session(request)
         return Response({"csrf_token": get_token(request)}, headers={"Cache-Control": "no-store"})
