@@ -1,0 +1,37 @@
+__pycache__/
+*.py[codz]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# 환경
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+ENV/
+
+# 로컬 DB
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+
+# 기사 입력과 파이프라인 산출물
+/storage/inputs/*
+!/storage/inputs/.gitkeep
+/storage/runs/*
+!/storage/runs/.gitkeep
+/storage/outputs/
+/storage/ai/*
+!/storage/ai/.gitkeep
+
+*.log

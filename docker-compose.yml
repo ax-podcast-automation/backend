@@ -1,0 +1,90 @@
+name: showcase-backend
+
+x-django-environment: &django_environment
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-true}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+  DB_NAME: ${DB_NAME:?Set DB_NAME in .env}
+  DB_USER: ${DB_USER:?Set DB_USER in .env}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  TZ: Asia/Seoul
+
+services:
+  backend:
+    build: .
+    image: showcase-backend:dev
+    environment: *django_environment
+    ports:
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./src:/app/src
+      - podcast_storage:/app/storage
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  worker:
+    profiles: [ai]
+    build:
+      context: .
+      target: worker
+      additional_contexts:
+        ai_source: ${AI_SOURCE_DIR:-../ai}
+    image: showcase-backend-worker:dev
+    init: true
+    environment:
+      <<: *django_environment
+      AX_CONFIG: ${AX_CONFIG:-/app/ai/worker.yaml}
+      AX_VOICES_ROOT: /app/ai
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
+      MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
+      HF_HOME: /app/model-cache/huggingface
+    volumes:
+      - ./src:/app/src
+      - podcast_storage:/app/storage
+      - ai_model_cache:/app/model-cache
+      - type: bind
+        source: ${AI_ASSETS_DIR:-./storage/ai}
+        target: /app/ai
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    command: ["--default-time-zone=+00:00"]
+    ports:
+      - "127.0.0.1:3307:3306"
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:?Set DB_NAME in .env}
+      MYSQL_USER: ${DB_USER:?Set DB_USER in .env}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_ROOT_HOST: localhost
+      TZ: Asia/Seoul
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP --host=127.0.0.1
+          --user="$${MYSQL_USER}" --database="$${MYSQL_DATABASE}"
+          --execute='SELECT 1' >/dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+volumes:
+  mysql_data:
+  podcast_storage:
+  ai_model_cache:
