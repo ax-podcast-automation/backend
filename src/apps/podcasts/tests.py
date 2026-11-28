@@ -3,14 +3,23 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from django.conf import settings
 from django.db import IntegrityError
 from rest_framework.test import APIClient, APITestCase
 
 from apps.pipeline.models import Job, PipelineRun
 
+from .access import CREATION_SESSION_KEY
 from .models import Episode, EpisodeSource
+
+def enter_podcast_session(client):
+    creation_session_id = uuid4()
+    session = client.session
+    session[CREATION_SESSION_KEY] = str(creation_session_id)
+    session.save()
+    return creation_session_id
 
 
 def article(order):
@@ -52,6 +61,41 @@ class CreatePodcastTests(APITestCase):
         self.assertEqual(list(self.inputs.iterdir()), [])
         self.assertEqual(list(self.runs.iterdir()), [])
 
+    def test_first_guest_request_checks_csrf_and_issues_a_session(self):
+        guest = APIClient(enforce_csrf_checks=True)
+        self.assertEqual(guest.post(self.url, self.payload, format="json").status_code, 403)
+        session_response = guest.get("/api/podcasts/session/")
+        self.assertEqual(session_response.status_code, 200)
+        self.assertEqual(session_response["Cache-Control"], "no-store")
+        self.assertNotIn(settings.SESSION_COOKIE_NAME, guest.cookies)
+        self.assertEqual(guest.post(self.url, self.payload, format="json").status_code, 403)
+        self.assert_no_registration()
+
+        token = session_response.json()["csrf_token"]
+        creation = guest.post(self.url, self.payload, format="json", HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(creation.status_code, 202, creation.data)
+        self.assertTrue(creation.cookies[settings.SESSION_COOKIE_NAME]["httponly"])
+        status_url = f"/api/podcasts/{creation.json()['run_id']}/status/"
+        self.assertEqual(guest.get(status_url).status_code, 200)
+        self.assertEqual(APIClient().get(status_url).status_code, 403)
+
+    def test_a_new_guest_session_cannot_open_work_from_the_expired_session(self):
+        creation = self.client.post(self.url, self.payload, format="json")
+        self.assertEqual(creation.status_code, 202, creation.data)
+        original_url = f"/api/podcasts/{creation.json()['run_id']}/status/"
+        self.assertEqual(self.client.get(original_url).status_code, 200)
+
+        session = self.client.session
+        original_id = session[CREATION_SESSION_KEY]
+        session.set_expiry(-1)
+        session.save()
+        self.assertEqual(self.client.get(original_url).status_code, 403)
+
+        next_creation = self.client.post(self.url, self.payload, format="json")
+        self.assertEqual(next_creation.status_code, 202, next_creation.data)
+        self.assertNotEqual(self.client.session[CREATION_SESSION_KEY], original_id)
+        self.assertEqual(self.client.get(original_url).status_code, 404)
+
     def test_creates_queued_job_and_writes_ordered_manifest(self):
         response = self.client.post(self.url, self.payload, format="json")
         self.assertEqual(response.status_code, 202, response.data)
@@ -62,6 +106,7 @@ class CreatePodcastTests(APITestCase):
         self.assertEqual(datetime.fromisoformat(data["created_at"]).tzinfo, timezone.utc)
 
         episode = Episode.objects.get(pk=UUID(data["episode_id"]))
+        self.assertEqual(str(episode.creation_session_id), self.client.session[CREATION_SESSION_KEY])
         self.assertEqual(episode.broadcast_date, date(2026, 11, 27))
         run = PipelineRun.objects.get(pk=UUID(data["run_id"]), episode=episode)
         self.assertEqual(Job.objects.get(run=run).status, Job.Status.QUEUED)
@@ -129,10 +174,9 @@ class CreatePodcastTests(APITestCase):
                 self.assert_no_registration()
 
     def test_database_failure_rolls_back_rows_and_removes_artifacts(self):
+        self.client.raise_request_exception = False
         with patch("apps.podcasts.services.Job.objects.create", side_effect=IntegrityError):
-            response = APIClient(raise_request_exception=False).post(
-                self.url, self.payload, format="json"
-            )
+            response = self.client.post(self.url, self.payload, format="json")
 
         self.assertEqual(response.status_code, 500)
         self.assert_no_registration()
@@ -145,10 +189,9 @@ class CreatePodcastTests(APITestCase):
                 raise OSError("could not write manifest")
             return write_text(path, *args, **kwargs)
 
+        self.client.raise_request_exception = False
         with patch.object(Path, "write_text", fail_manifest):
-            response = APIClient(raise_request_exception=False).post(
-                self.url, self.payload, format="json"
-            )
+            response = self.client.post(self.url, self.payload, format="json")
 
         self.assertEqual(response.status_code, 500)
         self.assert_no_registration()
@@ -164,6 +207,8 @@ class PodcastStatusTests(APITestCase):
         cls.episode = Episode.objects.create(broadcast_date=date(2026, 11, 27))
 
     def setUp(self):
+        self.episode.creation_session_id = enter_podcast_session(self.client)
+        self.episode.save(update_fields=["creation_session_id"])
         temp_storage = TemporaryDirectory()
         self.addCleanup(temp_storage.cleanup)
         storage = Path(temp_storage.name)
@@ -202,6 +247,8 @@ class PodcastStatusTests(APITestCase):
                 "finished_at": None,
                 "error_message": None,
                 "download_url": None,
+                "script_download_url": None,
+                "transcript_url": None,
                 "expires_at": None,
                 **fields,
             },
@@ -312,6 +359,8 @@ class PodcastDownloadTests(APITestCase):
         cls.episode = Episode.objects.create(broadcast_date=date(2026, 11, 27))
 
     def setUp(self):
+        self.episode.creation_session_id = enter_podcast_session(self.client)
+        self.episode.save(update_fields=["creation_session_id"])
         temp_storage = TemporaryDirectory()
         self.addCleanup(temp_storage.cleanup)
         storage = Path(temp_storage.name)
@@ -350,10 +399,154 @@ class PodcastDownloadTests(APITestCase):
     def download_url(self, job):
         return f"/api/podcasts/{job.run_id}/download/"
 
+    def write_script(self, job, content):
+        path = self.runs / str(job.run_id) / "p4" / "episode_merged.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def script_url(self, job):
+        return f"/api/podcasts/{job.run_id}/script/"
+
+    def transcript_url(self, job):
+        return f"/api/podcasts/{job.run_id}/transcript/"
+
     def assert_download_url(self, job, expected):
         response = self.client.get(f"/api/podcasts/{job.run_id}/status/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["download_url"], expected)
+
+    def assert_script_download_url(self, job, expected):
+        response = self.client.get(f"/api/podcasts/{job.run_id}/status/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["script_download_url"], expected)
+
+    def test_result_endpoints_reject_other_sessions(self):
+        job = self.create_job()
+        self.write_audio(job, b"podcast audio")
+        self.write_script(job, json.dumps({
+            "opening": [{"speaker": "ANNOUNCER", "text": "안녕하세요."}],
+            "segments": [],
+            "closing": [],
+        }))
+        other_browser = APIClient()
+        enter_podcast_session(other_browser)
+        for endpoint in ("status", "download", "script", "transcript"):
+            with self.subTest(endpoint=endpoint):
+                url = f"/api/podcasts/{job.run_id}/{endpoint}/"
+                self.assertEqual(self.client.get(url).status_code, 200)
+                self.assertEqual(other_browser.get(url).status_code, 404)
+                self.assertEqual(APIClient().get(url).status_code, 403)
+
+    def test_downloads_the_final_script_in_broadcast_order(self):
+        job = self.create_job()
+        self.write_script(job, json.dumps({
+            "opening": [{"speaker": "ANCHOR", "text": "안녕하세요."}],
+            "segments": [
+                {"turns": [{"speaker": "REPORTER", "text": "첫 번째 소식입니다."}]},
+                {"turns": [{"speaker": "ANCHOR", "text": "두 번째 소식입니다."}]},
+            ],
+            "closing": [{"speaker": "ANCHOR", "text": "고맙습니다."}],
+        }))
+
+        response = self.client.get(self.script_url(job), HTTP_ACCEPT="text/plain")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(
+            response["Content-Disposition"], 'attachment; filename="podcast_script_20261127.txt"'
+        )
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(
+            response.content.decode("utf-8"),
+            "앵커: 안녕하세요.\n\n리포터: 첫 번째 소식입니다.\n\n앵커: 두 번째 소식입니다.\n\n앵커: 고맙습니다.\n",
+        )
+        self.assert_script_download_url(job, self.script_url(job))
+
+    def test_missing_or_invalid_script_is_not_advertised(self):
+        job = self.create_job()
+        for content in (None, "", "{", '{"opening":[],"segments":[null],"closing":[]}'):
+            with self.subTest(content=content):
+                if content is not None:
+                    self.write_script(job, content)
+                response = self.client.get(self.script_url(job), HTTP_ACCEPT="text/plain")
+                self.assertEqual(response.status_code, 404)
+                self.assert_script_download_url(job, None)
+
+    def test_script_shares_the_completion_and_expiry_rules(self):
+        job = self.create_job(status=Job.Status.RUNNING, finished_at=None)
+        self.write_script(job, json.dumps({
+            "opening": [{"speaker": "ANCHOR", "text": "안녕하세요."}],
+            "segments": [],
+            "closing": [],
+        }))
+        self.assertEqual(self.client.get(self.script_url(job)).status_code, 409)
+        self.assertEqual(self.client.get(self.transcript_url(job)).status_code, 409)
+        self.assert_script_download_url(job, None)
+
+        job.status = Job.Status.SUCCEEDED
+        job.finished_at = self.finished_at
+        job.save(update_fields=["status", "finished_at"])
+        self.clock.return_value = self.expires_at
+        self.assertEqual(self.client.get(self.script_url(job)).status_code, 410)
+        self.assertEqual(self.client.get(self.transcript_url(job)).status_code, 410)
+        self.assert_script_download_url(job, None)
+
+    def test_announcer_script_and_transcript_use_the_latest_ai_format(self):
+        job = self.create_job()
+        self.write_script(job, json.dumps({
+            "opening": [
+                {"turn_uid": "X.OPEN.1", "speaker": "ANNOUNCER", "text": "안녕하세요. 오늘의 소식입니다."},
+            ],
+            "segments": [
+                {"turns": [{"turn_uid": "A01.P01", "speaker": "ANNOUNCER", "text": "첫 기사입니다."}]},
+            ],
+            "closing": [],
+        }))
+        timeline_path = self.runs / str(job.run_id) / "tts" / "timeline.json"
+        timeline_path.parent.mkdir()
+        timeline = {
+            "version": 1,
+            "episode_id": str(job.run.episode_id),
+            "duration_ms": 1800,
+            "sentences": [
+                {"index": 0, "turn_uid": "X.OPEN.1", "text": "안녕하세요.",
+                 "start_ms": 50, "end_ms": 400, "aligned": True},
+                {"index": 1, "turn_uid": "X.OPEN.1", "text": "오늘의 소식입니다.",
+                 "start_ms": 500, "end_ms": 1000, "aligned": False},
+                {"index": 2, "turn_uid": "A01.P01", "text": "첫 기사입니다.",
+                 "start_ms": 1250, "end_ms": 1750, "aligned": True},
+            ],
+        }
+        timeline_path.write_text(json.dumps(timeline), encoding="utf-8")
+
+        script = self.client.get(self.script_url(job))
+        self.assertEqual(script.status_code, 200)
+        self.assertEqual(
+            script.content.decode(),
+            "진행자: 안녕하세요. 오늘의 소식입니다.\n\n진행자: 첫 기사입니다.\n",
+        )
+        response = self.client.get(self.transcript_url(job))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(response.json(), {"segments": [
+            {"speaker": "진행자", "text": "안녕하세요.", "start_ms": 50, "end_ms": 400},
+            {"speaker": "진행자", "text": "오늘의 소식입니다.", "start_ms": 500, "end_ms": 1000},
+            {"speaker": "진행자", "text": "첫 기사입니다.", "start_ms": 1250, "end_ms": 1750},
+        ]})
+        status_response = self.client.get(f"/api/podcasts/{job.run_id}/status/")
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.json()["script_download_url"], self.script_url(job))
+        self.assertEqual(status_response.json()["transcript_url"], self.transcript_url(job))
+
+        untimed = {"segments": [
+            {"speaker": "진행자", "text": "안녕하세요. 오늘의 소식입니다.", "start_ms": None, "end_ms": None},
+            {"speaker": "진행자", "text": "첫 기사입니다.", "start_ms": None, "end_ms": None},
+        ]}
+        timeline["sentences"][1]["start_ms"] = 300
+        timeline_path.write_text(json.dumps(timeline), encoding="utf-8")
+        self.assertEqual(self.client.get(self.transcript_url(job)).json(), untimed)
+        timeline_path.unlink()
+        self.assertEqual(self.client.get(self.transcript_url(job)).json(), untimed)
 
     def test_streams_canonical_mp3_before_legacy_audio(self):
         job = self.create_job()

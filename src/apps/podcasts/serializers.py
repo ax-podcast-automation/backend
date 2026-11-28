@@ -81,4 +81,23 @@ class PodcastStatusSerializer(serializers.Serializer):
         allow_null=True,
         help_text="다운로드 가능한 음성 파일의 상대 경로입니다.",
     )
+    script_download_url = serializers.CharField(
+        allow_null=True,
+        help_text="다운로드 가능한 방송 대본의 상대 경로입니다.",
+    )
+    transcript_url = serializers.CharField(
+        allow_null=True,
+        help_text="재생 화면에서 사용할 대본과 구간 정보를 제공합니다.",
+    )
     expires_at = serializers.DateTimeField(default_timezone=UTC, allow_null=True)
+
+
+class TranscriptSegmentSerializer(serializers.Serializer):
+    speaker = serializers.CharField()
+    text = serializers.CharField()
+    start_ms = serializers.IntegerField(min_value=0, allow_null=True)
+    end_ms = serializers.IntegerField(min_value=0, allow_null=True)
+
+
+class PodcastTranscriptSerializer(serializers.Serializer):
+    segments = TranscriptSegmentSerializer(many=True)
