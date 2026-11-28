@@ -84,7 +84,7 @@ Worker는 위 파일을 모두 확인하고 업로드가 끝난 뒤 성공으로
 
 ### AWS 및 인증서 준비
 
-1. EC2에 Docker Engine과 Compose, Certbot을 준비합니다. Elastic IP를 연결하고 API 도메인의 DNS A 레코드를 해당 주소로 지정합니다. Security Group에는 80과 443을 공개하고, 22는 관리자와 배포 러너의 고정 출발지에만 허용합니다.
+1. EC2에 Docker Engine과 Compose, Certbot을 준비합니다. Elastic IP를 연결하고 API 도메인의 DNS A 레코드를 해당 주소로 지정합니다. Security Group에는 API용 80과 443을 허용합니다. GitHub Actions는 Session Manager에서 SSH 터널을 열기 때문에 배포 러너용 인바운드 22 규칙이 필요 없습니다.
 2. 버킷은 전용으로 만들고 Block Public Access와 기본 암호화(SSE-S3)를 활성화합니다. 결과물의 물리적 삭제를 위해 버전 관리와 Object Lock을 끈 버킷을 사용합니다. `deploy/aws/s3-lifecycle.example.json`에 있는 규칙을 같은 접두사로 설정합니다.
 3. `deploy/aws/ec2-artifact-policy.example.json`의 버킷과 접두사를 맞춰 EC2 인스턴스 프로파일의 IAM Role에 연결합니다. 인스턴스는 IMDSv2만 허용하고 Docker에서 접근할 수 있도록 응답 hop limit을 2로 설정합니다. boto3는 EC2의 임시 자격 증명을 사용합니다. [EC2 메타데이터 옵션](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-options.html)
 4. 첫 인증서는 Nginx를 띄우기 전에 DNS와 80 포트를 확인하고 발급합니다. 예를 들어 운영 API 주소를 `API_DOMAIN`에 지정한 후 `sudo certbot certonly --standalone -d "$API_DOMAIN"`을 실행합니다. 인증서 디렉터리와 ACME 웹루트 폴더를 호스트에 준비하고 `.env.prod`의 경로를 채웁니다. 컨테이너의 TLS 경로는 마운트된 디렉터리 기준으로 지정합니다. 갱신에는 실행 중인 Nginx가 제공하는 `/.well-known/acme-challenge/`와 연결된 호스트 웹루트를 사용하도록 `certbot reconfigure --cert-name "$API_DOMAIN" --webroot --webroot-path "$ACME_DIR"`로 전환합니다. Certbot의 deploy hook에 운영 릴리스의 Compose `exec -T nginx nginx -s reload`를 연결합니다. [Certbot 공식 문서](https://eff-certbot.readthedocs.io/en/stable/using.html)
@@ -137,14 +137,32 @@ compose=(docker compose --env-file "$DEPLOY_ROOT/.env.prod" --env-file "$RELEASE
 
 ### GitHub Actions
 
-PR과 `develop` 대상 CI에서 API 이미지 빌드, 임시 MySQL 테스트와 운영 설정 검사를 수행합니다. 운영 배포는 `workflow_dispatch`와 운영 브랜치 조건을 만족해야 합니다. GitHub의 `production` Environment에는 승인자와 배포 브랜치 제한을 설정할 수 있습니다.
+PR과 `develop` 대상 CI에서 API 이미지 빌드, 임시 MySQL 테스트와 운영 설정 검사를 수행합니다. 운영 배포는 GitHub 기본 브랜치에 워크플로우가 등록된 상태에서 `main`을 선택해 수동 실행합니다. GitHub의 `production` Environment에도 배포 브랜치를 `main`으로 제한하고, 가능한 경우 승인자를 지정합니다.
 
-수동 실행 메뉴를 사용하려면 GitHub 기본 브랜치에도 배포 워크플로우 파일이 있어야 합니다.
+#### AWS OIDC와 SSM 준비
 
-- Repository 변수 `PODCAST_PRODUCTION_BRANCH`에 승인된 운영 브랜치를 지정합니다. `PODCAST_AI_REPOSITORY`에는 AI 레포의 `owner/repo`, `PODCAST_AI_REVISION`에는 승인한 40자리 Git SHA를 지정합니다.
-- 배포 변수는 `PODCAST_EC2_ROOT`, 플랫폼에 맞는 `PODCAST_DOCKER_PLATFORM`, 고정 출발지 배포 러너를 선택할 때 `PODCAST_DEPLOY_RUNNER`입니다. ARM 이미지는 해당 아키텍처의 러너에서 빌드합니다.
-- Environment Secrets에는 `PODCAST_EC2_HOST`, `PODCAST_EC2_USER`, `PODCAST_EC2_SSH_KEY`, 검증한 호스트 공개키가 들어 있는 `PODCAST_EC2_KNOWN_HOSTS`를 넣습니다. 비공개 AI 저장소를 읽을 때 `PODCAST_AI_READ_TOKEN`에는 해당 저장소만 읽을 수 있는 토큰을 넣습니다.
-- EC2의 배포 사용자에게 Docker 사용 권한을 부여하고, 비공개 GHCR 이미지를 쓸 경우 읽기 전용 인증을 설정합니다. 배포에 쓰는 SSH 사용자, 런타임 AI 키와 DB 비밀번호는 각각 해당 환경에서 관리합니다.
+1. IAM의 `token.actions.githubusercontent.com` OIDC 공급자에 `sts.amazonaws.com` audience가 있는지 확인합니다. `showcase-github-deploy-role`의 신뢰 관계에 [OIDC 신뢰 정책 예시](deploy/aws/github-deploy-oidc-trust.example.json)를 적용합니다. 저장소와 소유자의 ID, `main`의 전체 ref, `production` 환경과 워크플로우 이름을 검사합니다. 두 `sub` 값은 GitHub의 기존 및 불변 주체 형식을 지원합니다. 실제 레포에 별도 주체 템플릿이 설정되어 있다면 정확한 주체 값으로 맞춥니다. [GitHub OIDC 주체 형식](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims) · [AWS OIDC 조건 키](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+2. `showcase-github-deploy-policy`를 [SSM SSH 권한 예시](deploy/aws/github-deploy-ssm-policy.example.json)와 대조하고 이 역할에 적용합니다. 지정한 EC2와 AWS 소유 `AWS-StartSSHSession` 문서로만 세션을 시작하도록 범위를 제한합니다. 데이터 채널과 종료 권한은 해당 인스턴스에서 그 호출자가 시작한 세션으로 한정합니다. 역할에 다른 광범위한 SSM 허용 정책이 연결되어 있는지도 확인합니다. `sts get-caller-identity`는 IAM에서 추가 허용 권한을 부여하지 않아도 호출할 수 있습니다.
+3. 자신의 세션을 찾는 데 IAM 사용자 이름 대신 `${aws:userid}`를 씁니다. IAM 사용자의 값은 사용자 고유 ID이고, OIDC 임시 역할 세션의 값은 `역할 고유 ID:역할 세션 이름`입니다. SSM이 세션에 설정하는 소유자 태그가 이 값과 일치합니다. 역할 세션 이름은 실행 ID와 시도 번호를 포함합니다. [SSM 세션 소유자 태그](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-examples.html) · [STS 호출자 확인](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html)
+4. Systems Manager에서 EC2가 온라인 관리 노드인지 확인합니다. EC2에는 SSM Agent와 인스턴스 Role의 `AmazonSSMManagedInstanceCore`, 리전 SSM 서비스로의 아웃바운드 HTTPS가 필요합니다. SSH 데몬은 인스턴스 내부 22번에서 동작해야 하고 `ubuntu` 사용자의 `authorized_keys`에 기존 배포 키가 있어야 합니다. 인스턴스 Role은 배포용 GitHub OIDC Role과 별개입니다. Security Group에는 공개 SSH 규칙을 두지 않습니다. [Session Manager를 통한 SSH](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started-enable-ssh-connections.html)
+
+#### GitHub 변수와 Secrets
+
+| 추가 Repository Variable | 값 |
+| --- | --- |
+| `PODCAST_AWS_ROLE_ARN` | `arn:aws:iam::021891605425:role/showcase-github-deploy-role` |
+| `PODCAST_AWS_REGION` | `ap-northeast-2` |
+| `PODCAST_EC2_INSTANCE_ID` | `i-0f37d9edbc72de38f` |
+
+- 기존 Repository 변수 `PODCAST_PRODUCTION_BRANCH=main`, `PODCAST_EC2_ROOT=/opt/podcast`, `PODCAST_AI_REPOSITORY`, `PODCAST_AI_REVISION`과 `PODCAST_DOCKER_PLATFORM`을 사용합니다. AI 리비전은 승인한 40자리 Git SHA입니다. `PODCAST_DEPLOY_RUNNER`는 별도 Linux 러너가 필요할 때 지정합니다. ARM 이미지는 해당 아키텍처의 러너에서 빌드할 수 있습니다.
+- 기존 `PODCAST_EC2_USER=ubuntu`, `PODCAST_EC2_SSH_KEY`, `PODCAST_EC2_KNOWN_HOSTS`를 재사용합니다. `PODCAST_EC2_HOST=54.116.147.146`은 신뢰한 SSH 호스트 키의 `HostKeyAlias`입니다. 실제 SSM 연결 대상은 EC2 인스턴스 ID입니다. `known_hosts`의 키는 EC2에서 확인한 공개키와 일치해야 합니다. 비공개 AI 레포에는 기존 `PODCAST_AI_READ_TOKEN`을 사용합니다. 런타임 AI 키와 DB 비밀번호는 EC2에서 관리합니다.
+- 새 Secret은 필요하지 않습니다. 워크플로우가 GitHub OIDC로 AWS 임시 자격 증명을 발급받습니다.
+
+#### 첫 실행
+
+1. IAM 정책과 GitHub 설정을 확인한 후 워크플로우 파일을 `main`에 반영합니다. GitHub Actions에서 **Deploy backend to EC2**를 열고 브랜치를 `main`으로 선택해 수동 실행합니다.
+2. Runner는 필요한 경우 AWS CLI v2와 Session Manager Plugin을 공식 배포처에서 설치합니다. STS 호출자와 SSM을 경유한 SSH 인증·호스트 키 확인을 통과해야 릴리스 파일을 전송합니다. 파일 전송과 `release.sh` 호출은 동일한 SSH 설정을 사용합니다.
+3. 배포 후 `https://ax-podcast.duckdns.org/healthz/`와 GitHub 배포 결과를 확인합니다. 이후 운영 요청을 확인하거나 실패 시 롤백 로그를 살펴봅니다.
 
 ### 백업, 복구, 운영 종료
 

@@ -1,29 +1,41 @@
 name: Deploy backend to EC2
 on:
   workflow_dispatch:
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 concurrency:
   group: podcast-production
   cancel-in-progress: false
 jobs:
   deploy:
-    if: vars.PODCAST_PRODUCTION_BRANCH != '' && github.ref_name == vars.PODCAST_PRODUCTION_BRANCH
+    if: github.ref == 'refs/heads/main' && vars.PODCAST_PRODUCTION_BRANCH == 'main'
     environment: production
     runs-on: ${{ vars.PODCAST_DEPLOY_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      PODCAST_EC2_INSTANCE_ID: ${{ vars.PODCAST_EC2_INSTANCE_ID }}
+      PODCAST_AWS_ROLE_ARN: ${{ vars.PODCAST_AWS_ROLE_ARN }}
+      DEPLOY_ROOT: ${{ vars.PODCAST_EC2_ROOT }}
+      AWS_PAGER: ""
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Validate the AI revision
+      - name: Validate deployment settings and the AI revision
         env:
           AI_REPO: ${{ vars.PODCAST_AI_REPOSITORY }}
           AI_REF: ${{ vars.PODCAST_AI_REVISION }}
+          PODCAST_AWS_REGION: ${{ vars.PODCAST_AWS_REGION }}
         run: |
           [[ "$AI_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           [[ "$AI_REF" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$PODCAST_EC2_INSTANCE_ID" =~ ^i-[a-f0-9]{17}$ ]] || { echo 'Invalid PODCAST_EC2_INSTANCE_ID.' >&2; exit 1; }
+          [[ "$PODCAST_AWS_ROLE_ARN" =~ ^arn:aws:iam::021891605425:role/[A-Za-z0-9_+=,.@/-]+$ ]] || { echo 'Invalid PODCAST_AWS_ROLE_ARN.' >&2; exit 1; }
+          [[ "$PODCAST_AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] || { echo 'Invalid PODCAST_AWS_REGION.' >&2; exit 1; }
+          [[ "$DEPLOY_ROOT" =~ ^/[a-zA-Z0-9._/-]+$ ]] || { echo 'Invalid PODCAST_EC2_ROOT.' >&2; exit 1; }
       - name: Check out the pinned AI package source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -47,26 +59,108 @@ jobs:
           docker buildx build --platform "$PLATFORM" --target worker --tag "$worker" --push \
             --build-context ai_source=./ai-source --build-arg PODCAST_AI_REVISION="$AI_REF" .
           printf 'PODCAST_API_IMAGE=%s\nPODCAST_WORKER_IMAGE=%s\n' "$api" "$worker" > images.env
-      - name: Apply the release over SSH
+      - name: Check AWS CLI v2 and Session Manager Plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v aws >/dev/null || [[ "$(aws --version 2>&1)" != aws-cli/2.* ]] ||
+             ! command -v session-manager-plugin >/dev/null; then
+            case "$(uname -m)" in
+              x86_64) cli_arch=x86_64; plugin_arch=64bit ;;
+              aarch64|arm64) cli_arch=aarch64; plugin_arch=arm64 ;;
+              *) echo 'Unsupported Linux runner architecture.' >&2; exit 1 ;;
+            esac
+            downloads=$(mktemp -d "$RUNNER_TEMP/podcast-aws.XXXXXXXX")
+            trap 'rm -rf -- "$downloads"' EXIT
+            if ! command -v aws >/dev/null || [[ "$(aws --version 2>&1)" != aws-cli/2.* ]]; then
+              cli_dir=$(mktemp -d "$RUNNER_TEMP/podcast-aws-cli.XXXXXXXX")
+              curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+                "https://awscli.amazonaws.com/awscli-exe-linux-${cli_arch}.zip" -o "$downloads/awscliv2.zip"
+              unzip -q "$downloads/awscliv2.zip" -d "$downloads"
+              "$downloads/aws/install" --install-dir "$cli_dir/install" --bin-dir "$cli_dir/bin"
+              export PATH="$cli_dir/bin:$PATH"
+              printf '%s\n' "$cli_dir/bin" >> "$GITHUB_PATH"
+            fi
+            if ! command -v session-manager-plugin >/dev/null; then
+              curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+                "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_${plugin_arch}/session-manager-plugin.deb" \
+                -o "$downloads/session-manager-plugin.deb"
+              sudo dpkg -i "$downloads/session-manager-plugin.deb"
+            fi
+          fi
+          aws --version
+          session-manager-plugin --version
+      - name: Assume the AWS deploy role using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          aws-region: ${{ vars.PODCAST_AWS_REGION }}
+          role-to-assume: ${{ vars.PODCAST_AWS_ROLE_ARN }}
+          role-session-name: podcast-deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          allowed-account-ids: '021891605425'
+          unset-current-credentials: true
+      - name: Verify AWS identity and SSH through Session Manager
+        shell: bash
         env:
-          SSH_HOST: ${{ secrets.PODCAST_EC2_HOST }}
+          SSH_HOST_KEY_ALIAS: ${{ secrets.PODCAST_EC2_HOST }}
           SSH_USER: ${{ secrets.PODCAST_EC2_USER }}
           SSH_KEY: ${{ secrets.PODCAST_EC2_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.PODCAST_EC2_KNOWN_HOSTS }}
-          DEPLOY_ROOT: ${{ vars.PODCAST_EC2_ROOT }}
         run: |
-          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9.-]+$ ]]
-          [[ "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
-          [[ "$DEPLOY_ROOT" =~ ^/[a-zA-Z0-9._/-]+$ ]]
+          set -euo pipefail
+          identity=$(aws sts get-caller-identity --query '[Account,Arn]' --output text)
+          read -r account caller <<< "$identity"
+          role_name=${PODCAST_AWS_ROLE_ARN##*/}
+          session_name="podcast-deploy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ "$account" != 021891605425 || "$caller" != "arn:aws:sts::$account:assumed-role/$role_name/$session_name" ]]; then
+            echo 'Unexpected AWS deployment identity.' >&2
+            exit 1
+          fi
+          [[ "$SSH_HOST_KEY_ALIAS" =~ ^[a-zA-Z0-9.-]+$ ]] || { echo 'Invalid PODCAST_EC2_HOST.' >&2; exit 1; }
+          [[ "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid PODCAST_EC2_USER.' >&2; exit 1; }
+          if [[ -z "$SSH_KEY" || -z "$SSH_KNOWN_HOSTS" ]]; then
+            echo 'Set PODCAST_EC2_SSH_KEY and PODCAST_EC2_KNOWN_HOSTS.' >&2
+            exit 1
+          fi
           umask 077
-          key="$RUNNER_TEMP/podcast_ssh"
-          known="$RUNNER_TEMP/podcast_known_hosts"
-          printf '%s\n' "$SSH_KEY" > "$key"
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$known"
-          opts=(-i "$key" -o "UserKnownHostsFile=$known" -o StrictHostKeyChecking=yes -o BatchMode=yes)
-          ssh_dest="$SSH_USER@$SSH_HOST"
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/podcast-ssh.XXXXXXXX")
+          printf 'PODCAST_SSH_DIR=%s\n' "$ssh_dir" >> "$GITHUB_ENV"
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/identity"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh-keygen -F "$SSH_HOST_KEY_ALIAS" -f "$ssh_dir/known_hosts" >/dev/null || {
+            echo 'PODCAST_EC2_KNOWN_HOSTS has no entry for the configured host key alias.' >&2
+            exit 1
+          }
+          cat > "$ssh_dir/config" <<EOF
+          Host podcast-deploy
+            HostName $PODCAST_EC2_INSTANCE_ID
+            User $SSH_USER
+            Port 22
+            HostKeyAlias $SSH_HOST_KEY_ALIAS
+            IdentityFile "$ssh_dir/identity"
+            IdentitiesOnly yes
+            UserKnownHostsFile "$ssh_dir/known_hosts"
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 20
+            ServerAliveInterval 15
+            ServerAliveCountMax 3
+            ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
+          EOF
+          ssh -F "$ssh_dir/config" -n -T podcast-deploy true
+      - name: Apply the release over SSM SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_command=(ssh -F "$PODCAST_SSH_DIR/config" -T podcast-deploy)
           release="$DEPLOY_ROOT/releases/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          ssh "${opts[@]}" "$ssh_dest" "mkdir -p '$release'"
+          "${ssh_command[@]}" "mkdir -p '$release'"
           tar -czf - docker-compose.prod.yml images.env deploy/nginx/templates deploy/release.sh deploy/cleanup.sh |
-            ssh "${opts[@]}" "$ssh_dest" "tar -xzf - -C '$release'"
-          ssh "${opts[@]}" "$ssh_dest" "bash '$release/deploy/release.sh' '$DEPLOY_ROOT' '$release'"
+            "${ssh_command[@]}" "tar -xzf - -C '$release'"
+          "${ssh_command[@]}" "bash '$release/deploy/release.sh' '$DEPLOY_ROOT' '$release'"
+      - name: Remove temporary SSH files
+        if: always() && env.PODCAST_SSH_DIR != ''
+        shell: bash
+        run: |
+          rm -f -- "$PODCAST_SSH_DIR/config" "$PODCAST_SSH_DIR/identity" "$PODCAST_SSH_DIR/known_hosts"
+          rmdir -- "$PODCAST_SSH_DIR"

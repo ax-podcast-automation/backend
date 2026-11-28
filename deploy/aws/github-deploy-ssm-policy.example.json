@@ -1,0 +1,37 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "StartSessionOnPodcastInstance",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ec2:ap-northeast-2:021891605425:instance/i-0f37d9edbc72de38f",
+      "Condition": {
+        "BoolIfExists": {
+          "ssm:SessionDocumentAccessCheck": "true"
+        }
+      }
+    },
+    {
+      "Sid": "AllowAwsSshSessionDocument",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ssm:ap-northeast-2::document/AWS-StartSSHSession"
+    },
+    {
+      "Sid": "UseAndCloseOwnPodcastSessions",
+      "Effect": "Allow",
+      "Action": [
+        "ssmmessages:OpenDataChannel",
+        "ssm:TerminateSession"
+      ],
+      "Resource": "arn:aws:ssm:ap-northeast-2:021891605425:session/*",
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}",
+          "ssm:resourceTag/aws:ssmmessages:target-id": "i-0f37d9edbc72de38f"
+        }
+      }
+    }
+  ]
+}
