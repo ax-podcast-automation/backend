@@ -1,0 +1,48 @@
+name: Backend CI
+on:
+  pull_request:
+  push:
+    branches: [develop]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build the production API image
+        run: docker build --target production -t podcast-ci:api .
+      - name: Test with MySQL and check production settings
+        shell: bash
+        run: |
+          cat > .env.ci <<EOF
+          DJANGO_SECRET_KEY=$(openssl rand -hex 40)
+          DJANGO_ALLOWED_HOSTS=testserver,api.example.invalid
+          DB_NAME=podcast_ci
+          DB_USER=podcast_ci
+          DB_PASSWORD=$(openssl rand -hex 24)
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24)
+          PODCAST_RESULT_STORAGE=local
+          PODCAST_API_IMAGE=podcast-ci:api
+          PODCAST_WORKER_IMAGE=podcast-ci:worker
+          AI_ASSETS_DIR=$RUNNER_TEMP
+          PODCAST_NGINX_SERVER_NAME=api.example.invalid
+          PODCAST_NGINX_TLS_CERT=/etc/letsencrypt/test-cert.pem
+          PODCAST_NGINX_TLS_KEY=/etc/letsencrypt/test-key.pem
+          PODCAST_TLS_DIR=$RUNNER_TEMP
+          PODCAST_ACME_DIR=$RUNNER_TEMP
+          EOF
+          compose=(docker compose --env-file .env.ci -f docker-compose.prod.yml)
+          trap '"${compose[@]}" down --volumes' EXIT
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --wait --wait-timeout 180 mysql
+          "${compose[@]}" exec -T mysql sh -ec \
+            'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --user=root -e "GRANT ALL ON test_podcast_ci.* TO '\''podcast_ci'\''@'\''%'\'';"'
+          "${compose[@]}" run --rm --no-deps backend python src/manage.py check --deploy --fail-level WARNING
+          "${compose[@]}" run --rm --no-deps \
+            -e DJANGO_SETTINGS_MODULE=config.settings -e PODCAST_SESSION_JOBS_PER_HOUR=0 \
+            -e PODCAST_GLOBAL_JOBS_PER_HOUR=0 -e PODCAST_MAX_PENDING_JOBS=0 \
+            -e PODCAST_MAX_AI_ATTEMPTS=1 -e PODCAST_AI_TIMEOUT=0 -e AWS_EC2_METADATA_DISABLED=true \
+            backend python src/manage.py test apps.podcasts apps.pipeline --noinput
+          "${compose[@]}" run --rm --no-deps backend python src/manage.py makemigrations --check --dry-run

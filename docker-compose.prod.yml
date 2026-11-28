@@ -1,0 +1,173 @@
+name: showcase-backend-prod
+
+x-logs: &logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-env: &app-env
+  DJANGO_SETTINGS_MODULE: config.production
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY}
+  DJANGO_DEBUG: "false"
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}
+  DJANGO_HEALTH_HOST: ${PODCAST_NGINX_SERVER_NAME:?Set PODCAST_NGINX_SERVER_NAME}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+  CSRF_TRUSTED_ORIGINS: ${CSRF_TRUSTED_ORIGINS:-}
+  DJANGO_STATIC_ROOT: /app/staticfiles
+  DJANGO_HSTS_SECONDS: ${DJANGO_HSTS_SECONDS:-31536000}
+  DB_NAME: ${DB_NAME:?Set DB_NAME}
+  DB_USER: ${DB_USER:?Set DB_USER}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  PODCAST_RESULT_STORAGE: ${PODCAST_RESULT_STORAGE:-s3}
+  PODCAST_S3_BUCKET: ${PODCAST_S3_BUCKET:-}
+  PODCAST_S3_PREFIX: ${PODCAST_S3_PREFIX:-results}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+  PODCAST_DB_RETENTION_DAYS: ${PODCAST_DB_RETENTION_DAYS:-90}
+  PODCAST_SESSION_JOBS_PER_HOUR: ${PODCAST_SESSION_JOBS_PER_HOUR:-3}
+  PODCAST_GLOBAL_JOBS_PER_HOUR: ${PODCAST_GLOBAL_JOBS_PER_HOUR:-20}
+  PODCAST_MAX_PENDING_JOBS: ${PODCAST_MAX_PENDING_JOBS:-10}
+  PODCAST_MAX_AI_ATTEMPTS: ${PODCAST_MAX_AI_ATTEMPTS:-2}
+  PODCAST_MAX_UPLOAD_ATTEMPTS: ${PODCAST_MAX_UPLOAD_ATTEMPTS:-3}
+  PODCAST_AI_TIMEOUT: ${PODCAST_AI_TIMEOUT:-900}
+  PODCAST_RETRY_DELAY: ${PODCAST_RETRY_DELAY:-30}
+
+services:
+  backend:
+    image: ${PODCAST_API_IMAGE:?Set PODCAST_API_IMAGE}
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+    volumes:
+      - podcast_storage:/app/storage
+      - staticfiles:/app/staticfiles
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, urllib.request;
+          request = urllib.request.Request("http://127.0.0.1:8000/healthz/",
+          headers={"Host": os.environ["DJANGO_HEALTH_HOST"], "X-Forwarded-Proto": "https"});
+          urllib.request.urlopen(request, timeout=3).close()
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *logs
+
+  worker:
+    image: ${PODCAST_WORKER_IMAGE:?Set PODCAST_WORKER_IMAGE}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    environment:
+      <<: *app-env
+      PODCAST_WORKER_READY_FILE: /tmp/podcast-worker.ready
+      AX_CONFIG: ${AX_CONFIG:-/app/ai/worker.yaml}
+      AX_VOICES_ROOT: /app/ai
+      HF_HOME: /app/model-cache/huggingface
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
+      MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
+    volumes:
+      - podcast_storage:/app/storage
+      - ai_model_cache:/app/model-cache
+      - type: bind
+        source: ${AI_ASSETS_DIR:?Set AI_ASSETS_DIR}
+        target: /app/ai
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import os, time;
+          age = time.time() - os.stat(os.environ["PODCAST_WORKER_READY_FILE"]).st_mtime;
+          raise SystemExit(age > int(os.environ["PODCAST_AI_TIMEOUT"]) + 1500)
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    logging: *logs
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--default-time-zone=+00:00"]
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:?Set DB_NAME}
+      MYSQL_USER: ${DB_USER:?Set DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_HOST: localhost
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP --host=127.0.0.1
+          --user="$${MYSQL_USER}" --database="$${MYSQL_DATABASE}"
+          --execute='SELECT 1' >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging: *logs
+
+  nginx:
+    image: nginx:1.30-alpine
+    restart: unless-stopped
+    environment:
+      NGINX_ENVSUBST_FILTER: "^PODCAST_NGINX_"
+      PODCAST_NGINX_SERVER_NAME: ${PODCAST_NGINX_SERVER_NAME:?Set PODCAST_NGINX_SERVER_NAME}
+      PODCAST_NGINX_TLS_CERT: ${PODCAST_NGINX_TLS_CERT:?Set PODCAST_NGINX_TLS_CERT}
+      PODCAST_NGINX_TLS_KEY: ${PODCAST_NGINX_TLS_KEY:?Set PODCAST_NGINX_TLS_KEY}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/templates:/etc/nginx/templates:ro
+      - staticfiles:/var/www/static:ro
+      - type: bind
+        source: ${PODCAST_TLS_DIR:?Set PODCAST_TLS_DIR}
+        target: /etc/letsencrypt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PODCAST_ACME_DIR:?Set PODCAST_ACME_DIR}
+        target: /var/www/acme
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    logging: *logs
+
+volumes:
+  mysql_data:
+  podcast_storage:
+  ai_model_cache:
+  staticfiles:

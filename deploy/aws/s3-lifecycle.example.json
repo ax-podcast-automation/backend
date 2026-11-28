@@ -1,0 +1,11 @@
+{
+  "Rules": [
+    {
+      "ID": "podcast-results-expiry-safety-net",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "results/" },
+      "Expiration": { "Days": 31 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+    }
+  ]
+}
