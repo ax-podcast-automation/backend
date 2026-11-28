@@ -40,7 +40,7 @@ FROM backend AS worker
 USER root
 COPY --from=ai-wheel /wheels/ /tmp/ai-wheels/
 RUN set -- /tmp/ai-wheels/ax_podcast-*.whl \
-    && python -m pip install --no-cache-dir "$1[providers,tts]" \
+    && python -m pip install --no-cache-dir "$1[providers,tts-remote]" \
     && rm -rf /tmp/ai-wheels \
     && install -d -o django -g django /app/model-cache
 

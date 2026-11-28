@@ -10,8 +10,8 @@ from apps.pipeline.models import Job, PipelineRun
 from .models import Episode, EpisodeSource
 
 
-def register_podcast(*, broadcast_date, sources):
-    episode = Episode(broadcast_date=broadcast_date)
+def register_podcast(*, broadcast_date, sources, creation_session_id):
+    episode = Episode(broadcast_date=broadcast_date, creation_session_id=creation_session_id)
     run = PipelineRun(episode=episode)
     input_dir = settings.INPUTS_DIR / str(run.pk)
     run_dir = settings.RUNS_DIR / str(run.pk)

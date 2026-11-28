@@ -1,20 +1,22 @@
 name: showcase-backend
 
+x-django-environment: &django_environment
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
+  DJANGO_DEBUG: ${DJANGO_DEBUG:-true}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+  DB_NAME: ${DB_NAME:?Set DB_NAME in .env}
+  DB_USER: ${DB_USER:?Set DB_USER in .env}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  TZ: Asia/Seoul
+
 services:
   backend:
     build: .
     image: showcase-backend:dev
-    environment: &django_environment
-      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
-      DJANGO_DEBUG: ${DJANGO_DEBUG:-true}
-      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
-      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
-      DB_NAME: ${DB_NAME:?Set DB_NAME in .env}
-      DB_USER: ${DB_USER:?Set DB_USER in .env}
-      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
-      DB_HOST: mysql
-      DB_PORT: "3306"
-      TZ: Asia/Seoul
+    environment: *django_environment
     ports:
       - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
     volumes:
@@ -35,10 +37,12 @@ services:
     init: true
     environment:
       <<: *django_environment
-      AX_CONFIG: ${AX_CONFIG:-}
+      AX_CONFIG: ${AX_CONFIG:-/app/ai/worker.yaml}
       AX_VOICES_ROOT: /app/ai
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MODAL_TOKEN_ID: ${MODAL_TOKEN_ID:-}
+      MODAL_TOKEN_SECRET: ${MODAL_TOKEN_SECRET:-}
       HF_HOME: /app/model-cache/huggingface
     volumes:
       - ./src:/app/src
@@ -57,6 +61,8 @@ services:
   mysql:
     image: mysql:8.4
     command: ["--default-time-zone=+00:00"]
+    ports:
+      - "127.0.0.1:3307:3306"
     environment:
       MYSQL_DATABASE: ${DB_NAME:?Set DB_NAME in .env}
       MYSQL_USER: ${DB_USER:?Set DB_USER in .env}
